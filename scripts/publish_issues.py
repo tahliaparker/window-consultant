@@ -5,7 +5,8 @@ import html
 from pathlib import Path
 from datetime import datetime, timezone
 from urllib.request import Request, urlopen
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
+from html.parser import HTMLParser
 
 OWNER = "tahliaparker"
 REPO = "window-consultant"
@@ -68,28 +69,141 @@ def slugify(value):
     return value.strip("-")[:70] or "article"
 
 
+ALLOWED_TAGS = {
+    "p", "br", "h2", "h3", "h4", "h5", "h6", "strong", "b", "em", "i",
+    "u", "blockquote", "ul", "ol", "li", "a", "img", "figure",
+    "figcaption", "hr", "pre", "code", "table", "thead", "tbody",
+    "tr", "th", "td", "sup", "sub",
+}
+VOID_TAGS = {"br", "img", "hr"}
+BLOCK_TAGS = {"p", "h2", "h3", "h4", "h5", "h6", "blockquote", "ul", "ol", "li", "figure", "pre", "table"}
+DROP_CONTENT = {"script", "style", "iframe", "object", "embed", "svg", "form", "textarea", "button"}
+
+
+def safe_url(value, image=False):
+    value = html.unescape(value or "").strip()
+    if not value or any(ord(ch) < 32 for ch in value):
+        return ""
+    parts = urlsplit(value)
+    if parts.scheme.lower() in ("http", "https") and parts.netloc:
+        return value
+    if not image and not parts.scheme and not parts.netloc and value.startswith(("/", "#")) and not value.startswith("//"):
+        return value
+    return ""
+
+
+class ContentSanitizer(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.output = []
+        self.stack = []
+        self.dropped = 0
+
+    def handle_starttag(self, tag, attrs):
+        tag = tag.lower()
+        if self.dropped:
+            if tag in DROP_CONTENT:
+                self.dropped += 1
+            return
+        if tag in DROP_CONTENT:
+            self.dropped = 1
+            return
+        if tag not in ALLOWED_TAGS:
+            return
+        attrs = dict(attrs)
+        allowed = []
+        if tag == "a":
+            href = safe_url(attrs.get("href"))
+            if href:
+                allowed = [("href", href), ("rel", "noopener noreferrer")]
+        elif tag == "img":
+            src = safe_url(attrs.get("src"), image=True)
+            if not src:
+                return
+            allowed = [("src", src), ("alt", attrs.get("alt") or ""), ("loading", "lazy")]
+        elif tag in {"td", "th"}:
+            for name in ("colspan", "rowspan"):
+                val = attrs.get(name) or ""
+                if val.isdigit() and 1 <= int(val) <= 20:
+                    allowed.append((name, val))
+        attributes = "".join(f' {name}="{html.escape(value, quote=True)}"' for name, value in allowed)
+        self.output.append(f"<{tag}{attributes}>")
+        if tag not in VOID_TAGS:
+            self.stack.append(tag)
+
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+
+    def handle_endtag(self, tag):
+        tag = tag.lower()
+        if self.dropped:
+            if tag in DROP_CONTENT:
+                self.dropped -= 1
+            return
+        if tag in self.stack:
+            while self.stack:
+                current = self.stack.pop()
+                self.output.append(f"</{current}>")
+                if current == tag:
+                    break
+
+    def handle_data(self, data):
+        if not self.dropped:
+            self.output.append(html.escape(data))
+
+    def close(self):
+        super().close()
+        while self.stack:
+            self.output.append(f"</{self.stack.pop()}>")
+
+
 def render_text(value):
-    value = html.escape(value or "")
+    value = (value or "").strip()
+    if not value:
+        return ""
+    # RSS content stored in Issues may contain HTML or escaped HTML.
+    if re.search(r"&lt;\s*(?:p|h[1-6]|img|div|ul|ol|blockquote|a)\b", value, re.I):
+        value = html.unescape(value)
+    has_html = bool(re.search(r"<\s*(?:p|br|h[1-6]|img|div|ul|ol|li|blockquote|a|figure|table)\b", value, re.I))
+    if not has_html:
+        # Preserve simple Markdown links for plain-text GitHub Issues.
+        pieces = []
+        last = 0
+        for match in re.finditer(r"\[([^\]]+)\]\((https?://[^)\s]+)\)", value):
+            pieces.append(html.escape(value[last:match.start()]))
+            url = safe_url(match.group(2))
+            label = html.escape(match.group(1))
+            pieces.append(f'<a href="{html.escape(url, quote=True)}" rel="noopener noreferrer">{label}</a>' if url else label)
+            last = match.end()
+        pieces.append(html.escape(value[last:]))
+        escaped = "".join(pieces)
+        return "\n".join("<p>" + para.replace("\n", "<br>") + "</p>" for para in re.split(r"\n\s*\n", escaped) if para.strip())
+    sanitizer = ContentSanitizer()
+    sanitizer.feed(value)
+    sanitizer.close()
+    return "".join(sanitizer.output)
 
-    def markdown_link(match):
-        url = html.escape(match.group(2), quote=True)
-        label = match.group(1)
-        return (
-            f'<a href="{url}" rel="noopener noreferrer">'
-            f"{label}</a>"
-        )
 
-    value = re.sub(
-        r"\[([^\]]+)\]\((https?://[^)\s]+)\)",
-        markdown_link,
-        value,
-    )
-
-    paragraphs = re.split(r"\n\s*\n", value)
-    return "\n".join(
-        "<p>" + p.replace("\n", "<br>") + "</p>"
-        for p in paragraphs if p.strip()
-    )
+def plain_text(value):
+    class Extractor(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.parts = []
+            self.dropped = 0
+        def handle_starttag(self, tag, attrs):
+            if tag in DROP_CONTENT:
+                self.dropped += 1
+            elif tag in BLOCK_TAGS and not self.dropped:
+                self.parts.append(" ")
+        def handle_endtag(self, tag):
+            if tag in DROP_CONTENT and self.dropped:
+                self.dropped -= 1
+        def handle_data(self, data):
+            if not self.dropped:
+                self.parts.append(data)
+    extractor = Extractor()
+    extractor.feed(html.unescape(value or ""))
+    return re.sub(r"\s+", " ", "".join(extractor.parts)).strip()
 
 
 CSS = """
@@ -249,6 +363,25 @@ a {
     font-size: 18px;
     overflow-wrap: anywhere;
 }
+.article-content img {
+    display: block;
+    max-width: 100%;
+    height: auto;
+    margin: 24px auto;
+}
+.article-content figure {
+    margin: 24px 0;
+}
+.article-content table {
+    display: block;
+    max-width: 100%;
+    overflow-x: auto;
+    border-collapse: collapse;
+}
+.article-content th, .article-content td {
+    border: 1px solid var(--line);
+    padding: 10px;
+}
 .article-content p {
     margin-bottom: 22px;
 }
@@ -384,11 +517,11 @@ def main():
 """
 
         (POSTS / filename).write_text(
-            page_template(title, article_body, content[:155]),
+            page_template(title, article_body, plain_text(content)[:155]),
             encoding="utf-8",
         )
 
-        summary = re.sub(r"\s+", " ", content).strip()
+        summary = plain_text(content)
         excerpt = html.escape(summary[:180])
         if len(summary) > 180:
             excerpt += "..."
